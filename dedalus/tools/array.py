@@ -540,3 +540,36 @@ def convert_to_cpu(array):
     """Convert array to CPU (numpy) array."""
     return np.from_dlpack(array, device="cpu")
 
+
+def recombine_forward(s, input, output):
+    """
+    Array-API version of libraries.spin_recombination.recombine_forward,
+    for non-Numpy arrays (e.g. CuPy). Input and output must be different buffers.
+    """
+    c = 2**(-1/2)
+    L = 2 * (input.shape[3] // 2)
+    output[:, :s] = input[:, :s]
+    output[:, s+2:] = input[:, s+2:]
+    a0_e, a0_o = input[:, s+0, :, 0:L:2], input[:, s+0, :, 1:L:2]
+    a1_e, a1_o = input[:, s+1, :, 0:L:2], input[:, s+1, :, 1:L:2]
+    output[:, s+0, :, 0:L:2] = (a1_e + a0_o) * c
+    output[:, s+1, :, 1:L:2] = (a1_o + a0_e) * c
+    output[:, s+1, :, 0:L:2] = (a1_e - a0_o) * c
+    output[:, s+0, :, 1:L:2] = (a1_o - a0_e) * c
+
+
+def recombine_backward(s, input, output):
+    """
+    Array-API version of libraries.spin_recombination.recombine_backward,
+    for non-Numpy arrays (e.g. CuPy). Input and output must be different buffers.
+    """
+    c = 2**(-1/2)
+    L = 2 * (input.shape[3] // 2)
+    output[:, :s] = input[:, :s]
+    output[:, s+2:] = input[:, s+2:]
+    a0_e, a0_o = input[:, s+0, :, 0:L:2], input[:, s+0, :, 1:L:2]
+    a1_e, a1_o = input[:, s+1, :, 0:L:2], input[:, s+1, :, 1:L:2]
+    output[:, s+0, :, 0:L:2] = (a1_o - a0_o) * c
+    output[:, s+0, :, 1:L:2] = (a0_e - a1_e) * c
+    output[:, s+1, :, 0:L:2] = (a0_e + a1_e) * c
+    output[:, s+1, :, 1:L:2] = (a0_o + a1_o) * c

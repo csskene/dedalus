@@ -533,6 +533,24 @@ def test_polar_tensor_roundtrip_mmax0(Nr, radius, alpha, k, dealias, dtype, buil
     assert np.allclose(f['g'], fg)
 
 
+@pytest.mark.parametrize('shape', [(2, 3, 4, 8, 5), (3, 4, 2, 10, 1)])
+@pytest.mark.parametrize('direction', ['forward', 'backward'])
+def test_spin_recombination_array(shape, direction):
+    """Tests that array-API spin recombination matches Cython."""
+    from dedalus.libraries import spin_recombination
+    from dedalus.tools import array
+    recombine_cython = getattr(spin_recombination, 'recombine_' + direction)
+    recombine_array = getattr(array, 'recombine_' + direction)
+    rng = np.random.default_rng(0)
+    for s in range(shape[1] - 1):
+        data = rng.standard_normal(shape)
+        out_cython = np.zeros_like(data)
+        out_array = np.zeros_like(data)
+        recombine_cython(s, data, out_cython)
+        recombine_array(s, data, out_array)
+        assert np.array_equal(out_cython, out_array)
+
+
 ## Cylinders
 
 @CachedFunction

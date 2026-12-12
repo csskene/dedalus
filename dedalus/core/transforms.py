@@ -1558,7 +1558,7 @@ class DiskRadialTransform(NonSeparableTransform):
         - Remove dependence on gdata_shape?
     """
 
-    def __init__(self, gdata_shape, basis_shape, axis, m_maps, s, k, alpha, dtype=np.complex128, dealias_before_converting=None):
+    def __init__(self, gdata_shape, basis_shape, axis, m_maps, s, k, alpha, dtype=np.complex128, dealias_before_converting=None, array_namespace=np):
         self.Nphi = basis_shape[0]
         self.Nmax = basis_shape[1] - 1
         super().__init__(gdata_shape, self.Nmax+1, axis, dtype)
@@ -1569,6 +1569,7 @@ class DiskRadialTransform(NonSeparableTransform):
         if dealias_before_converting is None:
             dealias_before_converting = GET_DEALIAS_BEFORE_CONVERTING()
         self.dealias_before_converting = dealias_before_converting
+        self.array_namespace = array_namespace
 
     def forward_reduced(self, gdata, cdata):
         # local_m = self.local_m
@@ -1634,7 +1635,7 @@ class DiskRadialTransform(NonSeparableTransform):
                 if not self.dealias_before_converting:
                     # Truncate to specified coeff_size
                     W = W[:max(self.N2c-Nmin,0)]
-                m_matrices[m] = np.asarray(W.astype(np.float64), order='C')
+                m_matrices[m] = self.array_namespace.asarray(W.astype(np.float64), order='C')
         return m_matrices
 
     @CachedAttribute
@@ -1654,7 +1655,7 @@ class DiskRadialTransform(NonSeparableTransform):
                 dN = abs(m + self.s) // 2
                 W[max(self.N2g-dN,0):] = 0
                 # Transpose and ensure C ordering for fast dot products
-                m_matrices[m] = np.asarray(W.T.astype(np.float64), order='C')
+                m_matrices[m] = self.array_namespace.asarray(W.T.astype(np.float64), order='C')
         return m_matrices
 
 

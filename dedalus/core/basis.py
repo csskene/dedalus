@@ -10,6 +10,7 @@ import array_api_compat
 from . import operators
 from ..libraries import spin_recombination
 from ..tools.array import kron, axslice, apply_matrix, permute_axis
+from ..tools import array as array_tools
 from ..tools.cache import CachedAttribute, CachedMethod, CachedClass
 from ..tools import jacobi
 from ..tools import clenshaw
@@ -1782,18 +1783,19 @@ class SpinRecombinationBasis:
         """Apply component-to-spin recombination."""
         # We assume gdata and out are different data buffers
         # and that we can safely overwrite gdata
+        xp = array_api_compat.array_namespace(gdata)
         if not tensorsig:
-            np.copyto(out, gdata)
+            xp.copyto(out, gdata)
         else:
             azimuth_axis = colat_axis - 1
             factors = self.spin_recombination_factors(tensorsig)
             if gdata.dtype == np.complex128:
                 # HACK: just copying the data so we can apply_matrix repeatedly
-                np.copyto(out, gdata)
+                xp.copyto(out, gdata)
                 for i, Ui in enumerate(factors):
                     if Ui is not None:
                         # Directly apply U
-                        apply_matrix(Ui, out, axis=i, out=out)
+                        apply_matrix(xp.asarray(Ui), out, axis=i, out=out)
             elif gdata.dtype == np.float64:
                 # Recombinations alternate between using gdata/out as input/output
                 # For an even number of transforms, we need a final copy
@@ -1808,27 +1810,31 @@ class SpinRecombinationBasis:
                         else:
                             input_view = reduced_view_5(out, i, azimuth_axis+len(tensorsig))
                             output_view = reduced_view_5(gdata, i, azimuth_axis+len(tensorsig))
-                        spin_recombination.recombine_forward(subaxis, input_view, output_view)
+                        if array_api_compat.is_numpy_namespace(xp):
+                            spin_recombination.recombine_forward(subaxis, input_view, output_view)
+                        else:
+                            array_tools.recombine_forward(subaxis, input_view, output_view)
                         num_recombinations += 1
                 if num_recombinations % 2 == 0:
-                    np.copyto(out, gdata)
+                    xp.copyto(out, gdata)
 
     def backward_spin_recombination(self, tensorsig, colat_axis, gdata, out):
         """Apply spin-to-component recombination."""
         # We assume gdata and out are different data buffers
         # and that we can safely overwrite gdata
+        xp = array_api_compat.array_namespace(gdata)
         if not tensorsig:
-            np.copyto(out, gdata)
+            xp.copyto(out, gdata)
         else:
             azimuth_axis = colat_axis - 1
             factors = self.spin_recombination_factors(tensorsig)
             if gdata.dtype == np.complex128:
                 # HACK: just copying the data so we can apply_matrix repeatedly
-                np.copyto(out, gdata)
+                xp.copyto(out, gdata)
                 for i, Ui in enumerate(factors):
                     if Ui is not None:
                         # Directly apply U
-                        apply_matrix(Ui.T.conj(), out, axis=i, out=out)
+                        apply_matrix(xp.asarray(Ui.T.conj()), out, axis=i, out=out)
             elif gdata.dtype == np.float64:
                 # Recombinations alternate between using gdata/out as input/output
                 # For an even number of transforms, we need a final copy
@@ -1843,10 +1849,13 @@ class SpinRecombinationBasis:
                         else:
                             input_view = reduced_view_5(out, i, azimuth_axis+len(tensorsig))
                             output_view = reduced_view_5(gdata, i, azimuth_axis+len(tensorsig))
-                        spin_recombination.recombine_backward(subaxis, input_view, output_view)
+                        if array_api_compat.is_numpy_namespace(xp):
+                            spin_recombination.recombine_backward(subaxis, input_view, output_view)
+                        else:
+                            array_tools.recombine_backward(subaxis, input_view, output_view)
                         num_recombinations += 1
                 if num_recombinations % 2 == 0:
-                    np.copyto(out, gdata)
+                    xp.copyto(out, gdata)
 
 
 # These are common for S2 and D2
@@ -2233,10 +2242,7 @@ class AnnulusBasis(PolarBasis, metaclass=CachedClass):
             dealias = tuple(dealias)
         if len(dealias) != 2:
             raise ValueError("Annulus dealias must have length 2.")
-        # azimuth_library: pick default
-        if azimuth_library is None:
-            # Todo: fix to work on GPUs
-            azimuth_library = RealFourier.default_cpu_library
+        # azimuth_library: None picks the CPU or GPU default from the distributor
         # radius_library: pick default
         if radius_library is None:
             # Todo: fix to work with GPUs
@@ -2521,10 +2527,7 @@ class DiskBasis(PolarBasis, metaclass=CachedClass):
             dealias = tuple(dealias)
         if len(dealias) != 2:
             raise ValueError("Disk dealias must have length 2.")
-        # azimuth_library: pick default
-        if azimuth_library is None:
-            # Todo: fix to work on GPUs
-            azimuth_library = RealFourier.default_cpu_library
+        # azimuth_library: None picks the CPU or GPU default from the distributor
         # radius_library: pick default
         if radius_library is None:
             radius_library = cls.default_library
@@ -2633,7 +2636,7 @@ class DiskBasis(PolarBasis, metaclass=CachedClass):
     @CachedMethod
     def transform_plan(self, dist, grid_shape, axis, s):
         """Build transform plan."""
-        return self.transforms[self.radius_library](grid_shape, self.shape, axis, self.m_maps(dist), s, self.k, self.alpha)
+        return self.transforms[self.radius_library](grid_shape, self.shape, axis, self.m_maps(dist), s, self.k, self.alpha, array_namespace=dist.array_namespace)
 
     def forward_transform_radius_Nmax0(self, field, axis, gdata, cdata):
         raise NotImplementedError("Not yet.")
@@ -2644,12 +2647,13 @@ class DiskBasis(PolarBasis, metaclass=CachedClass):
         # np.copyto(cdata, temp)
 
     def forward_transform_radius(self, field, axis, gdata, cdata):
+        xp = field.dist.array_namespace
         # Expand gdata if mmax=0 and dtype=float for spin recombination
         if self.mmax == 0 and self.dtype == np.float64:
             m_axis = len(field.tensorsig) + axis - 1
-            gdata = np.concatenate((gdata, np.zeros_like(gdata)), axis=m_axis)
+            gdata = xp.concat((gdata, xp.zeros_like(gdata)), axis=m_axis)
         # Apply spin recombination from gdata to temp
-        temp = np.zeros_like(gdata)
+        temp = xp.zeros_like(gdata)
         self.forward_spin_recombination(field.tensorsig, axis, gdata, temp)
         cdata.fill(0)  # OPTIMIZE: shouldn't be necessary
         # Transform component-by-component from temp to cdata
@@ -2668,17 +2672,18 @@ class DiskBasis(PolarBasis, metaclass=CachedClass):
         # np.copyto(gdata, temp)
 
     def backward_transform_radius(self, field, axis, cdata, gdata):
+        xp = field.dist.array_namespace
         # Create temporary
         if self.mmax == 0 and self.dtype == np.float64:
             m_axis = len(field.tensorsig) + axis - 1
             shape = list(gdata.shape)
             shape[m_axis] = 2
-            temp = np.zeros(shape, dtype=gdata.dtype)
+            temp = xp.zeros(shape, dtype=gdata.dtype)
             # Expand gdata for spin recombination
             gdata_orig = gdata
-            gdata = np.zeros(shape, dtype=gdata.dtype)
+            gdata = xp.zeros(shape, dtype=gdata.dtype)
         else:
-            temp = np.zeros_like(gdata)
+            temp = xp.zeros_like(gdata)
         # Transform component-by-component from cdata to temp
         S = self.spin_weights(field.tensorsig)
         for i, s in np.ndenumerate(S):
@@ -5111,7 +5116,7 @@ class PolarRadialInterpolate(operators.Interpolate, operators.PolarMOperator):
                slices_in[axis] = n_slice
                vec_in  = comp_in[tuple(slices_in)]
                vec_out = comp_out[tuple(slices_out)]
-               A = self.radial_matrix(spinindex, spinindex, m)
+               A = self.radial_matrix_device(spinindex, spinindex, m)
                apply_matrix(A, vec_in, axis=axis, out=vec_out)
         temp = np.copy(out.data)
         radial_basis.backward_spin_recombination(operand.tensorsig, axis, temp, out.data)
@@ -5587,7 +5592,7 @@ class IntegrateSpinBasis(operators.PolarMOperator):
                 slices = tuple(slices)
                 vec_in  = operand.data[slices]
                 vec_out = out.data[slices]
-                A = self._radial_matrix(self.radial_basis, m)
+                A = self.radial_matrix_device(None, None, m)
                 vec_out += apply_matrix(A, vec_in, axis=axis)
 
 

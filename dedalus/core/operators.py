@@ -2991,8 +2991,21 @@ class PolarMOperator(SpectralOperator):
                     vec_in  = comp_in[tuple(slices)]
                     vec_out = comp_out[tuple(slices)]
                     if vec_in.size and vec_out.size:
-                        A = self.radial_matrix(spinindex_in, spinindex_out, m)
+                        A = self.radial_matrix_device(spinindex_in, spinindex_out, m)
                         vec_out += apply_matrix(A, vec_in, axis=axis)
+
+    @CachedMethod
+    def radial_matrix_device(self, spinindex_in, spinindex_out, m):
+        """Radial matrix on the device holding the field data."""
+        matrix = self.radial_matrix(spinindex_in, spinindex_out, m)
+        if array_api_compat.is_cupy_namespace(self.array_namespace):
+            import cupy as cp
+            import cupyx.scipy.sparse as csp
+            if sparse.issparse(matrix):
+                matrix = csp.csr_matrix(matrix)
+            else:
+                matrix = cp.array(matrix)
+        return matrix
 
     def subproblem_matrix(self, subproblem):
         operand = self.args[0]

@@ -72,6 +72,13 @@ class SolverBase:
             # Override with full coupling according to config option
             if self.dist.is_cupy_namespace and config['matrix construction'].getboolean('COUPLE_GPU_SUBPROBLEMS'):
                 matrix_coupling = np.ones_like(problem.matrix_coupling, dtype=bool)
+                # Keep problem coupling on curvilinear angular axes, which build matrices per mode
+                for cs in self.dist.coordsystems:
+                    for subcs in getattr(cs, 'coordsystems', [cs]):
+                        if subcs.curvilinear:
+                            axis = self.dist.get_axis(subcs)
+                            angular = slice(axis, axis + subcs.dim - 1)
+                            matrix_coupling[angular] = problem.matrix_coupling[angular]
             else:
                 matrix_coupling = np.array(problem.matrix_coupling)
                 # Couple fully separable problems along last axis by default for efficiency
