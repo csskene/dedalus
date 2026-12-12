@@ -2,6 +2,7 @@
 
 from collections import deque, OrderedDict
 import numpy as np
+from scipy import sparse
 
 from .system import CoeffSystem
 from ..tools.array import apply_sparse, get_axpy
@@ -591,6 +592,12 @@ class RungeKuttaIMEX:
             # Remove old solver references
             for sp in subproblems:
                 sp.LHS_solvers = [None] * (self.stages+1)
+            self.LHS_solvers = [None] * (self.stages+1)
+        # The matsolver may solve all subproblems of a stage at once, as one block-diagonal
+        # matrix, when the subproblems hold equal numbers of subsystems
+        subsystem_counts = {len(sp.subsystems) for sp in subproblems}
+        stack = getattr(solver.matsolver, 'stack_subproblems', False) and len(subsystem_counts) == 1
+        nss = subsystem_counts.pop() if stack else None
 
         # Compute M.X(n,0) and L.X(n,0)
         # Ensure coeff space before subsystem gathers
@@ -638,9 +645,8 @@ class RungeKuttaIMEX:
             # Ensure coeff space before subsystem scatters
             for field in state_fields:
                 field.preset_layout('c')
-            for sp in subproblems:
-                # Construct LHS(n,i)
-                if update_LHS:
+            if update_LHS:
+                for sp in subproblems:
                     # Form updated LHS matrix on CPU for factorization
                     if STORE_EXPANDED_MATRICES:
                         # sp.LHS.data[:] = sp.M_exp.data + k_Hii*sp.L_exp.data
@@ -648,11 +654,20 @@ class RungeKuttaIMEX:
                         self.axpy_np(a=k_Hii, x=sp.L_exp.data, y=sp.LHS.data)
                     else:
                         sp.LHS = (sp.M_min + k_Hii*sp.L_min)  # CREATES TEMPORARY
-                    sp.LHS_solvers[i] = solver.matsolver(sp.LHS, array_namespace=self.xp, solver=solver)
-                # Slice out valid subdata, skipping invalid components
-                spRHS = RHS.get_subdata(sp)
-                spX = sp.LHS_solvers[i].solve(spRHS)  # CREATES TEMPORARY
-                self.xp.copyto(X.get_subdata(sp), spX)
+                    if not stack:
+                        sp.LHS_solvers[i] = solver.matsolver(sp.LHS, array_namespace=self.xp, solver=solver)
+                if stack:
+                    LHS = sparse.block_diag([sp.LHS for sp in subproblems], format='csr')
+                    self.LHS_solvers[i] = solver.matsolver(LHS, array_namespace=self.xp, solver=solver)
+            if stack:
+                # The stage data of all subproblems, stacked: (total size, subsystems per subproblem)
+                X.data.reshape(-1, nss)[:] = self.LHS_solvers[i].solve(RHS.data.reshape(-1, nss))
+            else:
+                for sp in subproblems:
+                    # Slice out valid subdata, skipping invalid components
+                    spRHS = RHS.get_subdata(sp)
+                    spX = sp.LHS_solvers[i].solve(spRHS)  # CREATES TEMPORARY
+                    self.xp.copyto(X.get_subdata(sp), spX)
             X.scatter_inputs(state_fields)
             solver.sim_time = sim_time_0 + k*c[i]
 

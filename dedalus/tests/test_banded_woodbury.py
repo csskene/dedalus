@@ -35,7 +35,7 @@ def test_banded_woodbury_blocks(dtype):
     A = A[perm][:, perm]
     solver = matsolvers['bandedwoodbury'](A)
     assert (solver.B, len(solver.dense)) == (len(blocks), 0)
-    assert (solver.kl, solver.ku, solver.k) == (2, 5, 3)
+    assert {(batch.kl, batch.ku, batch.k) for batch in solver.batches} == {(2, 5, 3)}
     b = np.random.default_rng(1).standard_normal((A.shape[0], 2)).astype(dtype)
     assert np.allclose(A @ solver.solve(b), b)
     assert np.allclose(A @ solver.solve(b[:, 0]), b[:, 0])

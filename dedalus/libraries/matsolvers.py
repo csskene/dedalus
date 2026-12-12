@@ -6,6 +6,7 @@ import scipy.sparse as sp
 import scipy.sparse.linalg as spla
 from scipy.sparse.csgraph import connected_components
 from functools import partial
+from types import SimpleNamespace
 import array_api_compat
 try:
     import cupyx.scipy.sparse as csp
@@ -253,6 +254,10 @@ class BandedWoodbury(SparseSolver):
     # Accepted relative error of the banded solve of each block, and the largest accepted
     # condition number (1 / tolerance) of its Woodbury capacitance matrix
     tolerance = 1e-10
+    # Number of batches of banded blocks, grouped by size
+    size_batch_count = 4
+    # The timestepper may solve all subproblems of a stage as one block-diagonal matrix
+    stack_subproblems = True
 
     def __init__(self, matrix, array_namespace=np, solver=None):
         self.array_namespace = array_namespace
@@ -260,41 +265,46 @@ class BandedWoodbury(SparseSolver):
         matrix = sp.csr_matrix(matrix)
         self.shape = matrix.shape
         self.dtype = matrix.dtype
+        # Reorder rows and columns by block once, so each block is a contiguous slice
+        row_order, col_order, bounds = self.split_blocks(matrix)
+        matrix = matrix[row_order][:, col_order]
         banded, dense = [], []
-        for rows, cols in self.split_blocks(matrix):
-            A = matrix[rows][:, cols]
+        for i0, i1 in zip(bounds[:-1], bounds[1:]):
+            rows, cols = row_order[i0:i1], col_order[i0:i1]
+            A = matrix[i0:i1, i0:i1]
             factors = self.factor_block(A, *self.block_band(A))
             if factors is None:
                 dense.append((rows, cols, sla.inv(A.toarray())))
             else:
                 banded.append((rows, cols) + factors)
-        # Common storage sizes of the banded blocks
         self.B = len(banded)
-        self.N = max((len(rows) for rows, *_ in banded), default=0)
-        self.kl = max((kl for rows, cols, kl, ku, *_ in banded), default=0)
-        self.ku = max((ku for rows, cols, kl, ku, *_ in banded), default=0)
-        self.k = max((V.shape[1] for *_, V in banded), default=0)
-        self._store_banded(banded)
+        # Batches of blocks of similar size, so little storage and work goes to padding
+        banded.sort(key=lambda block: len(block[0]))
+        groups = np.array_split(np.arange(self.B), min(self.size_batch_count, self.B)) if self.B else []
+        self.batches = [self._store_banded([banded[b] for b in group]) for group in groups]
         self._store_dense(dense)
 
     @staticmethod
     def split_blocks(matrix):
-        """Row and column indices of the independent blocks of the matrix."""
+        """
+        Row and column orderings that group the independent blocks of the matrix, and the
+        bounds of each block in them (blocks are square, so rows and columns share bounds).
+        """
         # Rows and columns are separate nodes, so row and column orderings need not match
         n = matrix.shape[0]
         if n == 0:
-            return []
+            return np.zeros(0, dtype=int), np.zeros(0, dtype=int), np.zeros(1, dtype=int)
         graph = sp.bmat([[None, matrix], [matrix.T, None]])
         count, labels = connected_components(graph, directed=False)
         row_labels, col_labels = labels[:n], labels[n:]
-        blocks = []
-        for label in range(count):
-            rows = np.flatnonzero(row_labels == label)
-            cols = np.flatnonzero(col_labels == label)
-            if len(rows) != len(cols):
-                raise ValueError("Matrix has a non-square block.")
-            blocks.append((rows, cols))
-        return blocks
+        # Stable sorts keep each block's rows and columns in their original order
+        row_order = np.argsort(row_labels, kind='stable')
+        col_order = np.argsort(col_labels, kind='stable')
+        row_bounds = np.searchsorted(row_labels[row_order], np.arange(count + 1))
+        col_bounds = np.searchsorted(col_labels[col_order], np.arange(count + 1))
+        if not np.array_equal(row_bounds, col_bounds):
+            raise ValueError("Matrix has a non-square block.")
+        return row_order, col_order, row_bounds
 
     def block_band(self, A):
         """Lower and upper bandwidths of a block, and its number k of dense leading rows."""
@@ -359,11 +369,15 @@ class BandedWoodbury(SparseSolver):
         return ab, VT
 
     def _store_banded(self, banded):
-        """Stack the banded factors on the device, batch axis last, padded to size N with identity blocks."""
+        """Stack the factors of a batch of banded blocks on the device, batch axis last, padded with identity."""
         xp = self.array_namespace
-        N, B, k = self.N, self.B, self.k
-        lu = np.zeros((2*self.kl+self.ku+1, N, B), dtype=self.dtype)
-        lu[self.kl+self.ku] = 1
+        B = len(banded)
+        N = max(len(rows) for rows, *_ in banded)
+        kl = max(kl for rows, cols, kl, ku, *_ in banded)
+        ku = max(ku for rows, cols, kl, ku, *_ in banded)
+        k = max(V.shape[1] for *_, V in banded)
+        lu = np.zeros((2*kl+ku+1, N, B), dtype=self.dtype)
+        lu[kl+ku] = 1
         ipiv = np.tile(np.arange(N, dtype=np.int32)[:, None], (1, B))
         WC = np.zeros((N, B, k), dtype=self.dtype)
         V = np.zeros((N, B, k), dtype=self.dtype)
@@ -373,7 +387,7 @@ class BandedWoodbury(SparseSolver):
         for b, (rows, cols, kl_b, ku_b, lu_b, ipiv_b, WC_b, V_b) in enumerate(banded):
             n, kb = len(rows), WC_b.shape[1]
             # Align the diagonal row kl_b + ku_b of this block's factors with row kl + ku
-            shift = (self.kl + self.ku) - (kl_b + ku_b)
+            shift = (kl + ku) - (kl_b + ku_b)
             lu[shift:shift+len(lu_b), :n, b] = lu_b
             ipiv[:n, b] = ipiv_b
             WC[:n, b, :kb] = WC_b
@@ -384,13 +398,9 @@ class BandedWoodbury(SparseSolver):
         if array_api_compat.is_cupy_namespace(xp):
             # The GPU kernel indexes with unsigned integers
             ipiv = ipiv.astype(np.uint32)
-        self.lu = xp.asarray(lu)
-        self.ipiv = xp.asarray(ipiv)
-        self.WC = xp.asarray(WC)
-        self.V = xp.asarray(V)
-        self.row_index = xp.asarray(row_index)
-        self.col_index = xp.asarray(col_index[valid])
-        self.valid_index = xp.asarray(np.flatnonzero(valid))
+        return SimpleNamespace(kl=kl, ku=ku, k=k, lu=xp.asarray(lu), ipiv=xp.asarray(ipiv), WC=xp.asarray(WC), V=xp.asarray(V),
+                               row_index=xp.asarray(row_index), col_index=xp.asarray(col_index[valid]),
+                               valid_index=xp.asarray(np.flatnonzero(valid)))
 
     def _store_dense(self, dense):
         """Stack the dense inverses on the device, in batches of equal block size."""
@@ -404,19 +414,19 @@ class BandedWoodbury(SparseSolver):
             Ainv = np.stack([Ainv for rows, cols, Ainv in group])
             self.dense.append((xp.asarray(rows), xp.asarray(cols), xp.asarray(Ainv)))
 
-    def _solve_banded(self, x):
-        """Solve the banded blocks in place for x of shape (N, B, C), then apply the Woodbury correction."""
+    def _solve_banded(self, batch, x):
+        """Solve a batch of banded blocks in place for x of shape (N, B, C), then apply the Woodbury correction."""
         xp = self.array_namespace
         if array_api_compat.is_cupy_namespace(xp):
             from ..tools.linalg_gpu import cupy_banded_lu_solve
-            cupy_banded_lu_solve(self.lu, self.ipiv, x, self.kl, self.ku)
+            cupy_banded_lu_solve(batch.lu, batch.ipiv, x, batch.kl, batch.ku)
         else:
-            gbtrs, = sla.get_lapack_funcs(('gbtrs',), (self.lu,))
-            for b in range(self.B):
-                x[:, b], info = gbtrs(self.lu[:, :, b], self.kl, self.ku, x[:, b], self.ipiv[:, b])
-        if self.k:
-            VTx = xp.einsum('nbk,nbc->bkc', self.V, x)
-            x = x - xp.einsum('nbk,bkc->nbc', self.WC, VTx)
+            gbtrs, = sla.get_lapack_funcs(('gbtrs',), (batch.lu,))
+            for b in range(x.shape[1]):
+                x[:, b], info = gbtrs(batch.lu[:, :, b], batch.kl, batch.ku, x[:, b], batch.ipiv[:, b])
+        if batch.k:
+            VTx = xp.einsum('nbk,nbc->bkc', batch.V, x)
+            x = x - xp.einsum('nbk,bkc->nbc', batch.WC, VTx)
         return x
 
     def solve(self, vector):
@@ -426,10 +436,10 @@ class BandedWoodbury(SparseSolver):
             vector = vector[:, None]
         out = xp.zeros((self.shape[1], vector.shape[1]), dtype=xp.result_type(self.dtype, vector.dtype))
         C = vector.shape[1]
-        if self.B:
-            x = vector[self.row_index].astype(out.dtype, copy=False)
-            x = self._solve_banded(x)
-            out[self.col_index] = x.reshape(-1, C)[self.valid_index]
+        for batch in self.batches:
+            x = vector[batch.row_index].astype(out.dtype, copy=False)
+            x = self._solve_banded(batch, x)
+            out[batch.col_index] = x.reshape(-1, C)[batch.valid_index]
         for rows, cols, Ainv in self.dense:
             # rows (Bd, n), Ainv (Bd, n, n): one batched product per block size
             out[cols] = (Ainv @ vector[rows]).reshape(-1, C)
