@@ -4,8 +4,11 @@ Classes for systems of coefficients/fields.
 """
 
 import numpy as np
+import array_api_compat
 from math import prod
+from scipy import sparse
 
+from ..tools.array import apply_sparse
 from ..tools.cache import CachedMethod
 from ..tools.general import unify
 
@@ -40,8 +43,10 @@ class CoeffSystem:
         # Build views
         i0 = i1 = 0
         self.views = views = {}
+        self.starts = {}
         for sp in subproblems:
             views[sp] = views_sp = {}
+            self.starts[sp] = i0
             # View for each individual subsystem
             i00 = i0
             for ss in sp.subsystems:
@@ -57,6 +62,94 @@ class CoeffSystem:
 
     def get_subdata(self, sp, ss=None):
         return self.views[sp][ss]
+
+    def gather_inputs(self, fields):
+        """Gather and precondition input-like field data for all subproblems at once (see Subproblem.gather_inputs)."""
+        self._gather(tuple(fields), 'pre_right_pinv')
+
+    def gather_outputs(self, fields):
+        """Gather and precondition output-like field data for all subproblems at once (see Subproblem.gather_outputs)."""
+        self._gather(tuple(fields), 'pre_left')
+
+    def scatter_inputs(self, fields):
+        """Precondition and scatter data to input-like fields for all subproblems at once (see Subproblem.scatter_inputs)."""
+        fields = tuple(fields)
+        matrix, targets = self._scatter_matrix(fields)
+        values = apply_sparse(matrix, self.data[:, None], axis=0)[:, 0]
+        for field, (start, stop, index) in zip(fields, targets):
+            field.data.reshape(-1)[index] = values[start:stop]
+
+    def _gather(self, fields, preconditioner):
+        xp = array_api_compat.array_namespace(self.data)
+        matrix = self._gather_matrix(fields, preconditioner)
+        field_data = xp.concatenate([field.data.reshape(-1) for field in fields])
+        apply_sparse(matrix, field_data[:, None], axis=0, out=self.data[:, None])
+
+    @CachedMethod
+    def _gather_matrix(self, fields, preconditioner):
+        """Sparse matrix taking the fields' concatenated flat data to this buffer."""
+        rows, cols, data = [], [], []
+        for sp, start in self.starts.items():
+            P = host_csr(getattr(sp, preconditioner)).tocoo()
+            index = sp.buffer_index(fields)
+            nss = index.shape[1]
+            for j in range(nss):
+                rows.append(start + P.row*nss + j)
+                cols.append(index[P.col, j])
+                data.append(P.data)
+        shape = (self.data.size, sum(field.data.size for field in fields))
+        return self._to_device(host_coo_to_csr(rows, cols, data, shape))
+
+    @CachedMethod
+    def _scatter_matrix(self, fields):
+        """
+        Sparse matrix taking this buffer to the scattered field entries, and for each field
+        the (start, stop) of its entries in the product and their flat indices in the field.
+        """
+        rows, cols, data, positions = [], [], [], []
+        size = 0
+        for sp, start in self.starts.items():
+            P = host_csr(sp.pre_right).tocoo()
+            index = sp.buffer_index(fields)
+            nss = index.shape[1]
+            for j in range(nss):
+                rows.append(size + P.row)
+                cols.append(start + P.col*nss + j)
+                data.append(P.data)
+                positions.append(index[:, j])
+                size += index.shape[0]
+        matrix = host_coo_to_csr(rows, cols, data, (size, self.data.size))
+        positions = np.concatenate(positions)
+        # Order the product by position in the fields, so each field's entries are contiguous
+        order = np.argsort(positions)
+        matrix = matrix[order]
+        positions = positions[order]
+        if np.any(np.diff(positions) == 0):
+            raise ValueError("Subsystems overlap in the field data.")
+        xp = array_api_compat.array_namespace(self.data)
+        offsets = np.cumsum([0] + [field.data.size for field in fields])
+        bounds = np.searchsorted(positions, offsets)
+        targets = [(bounds[i], bounds[i+1], xp.asarray(positions[bounds[i]:bounds[i+1]] - offsets[i])) for i in range(len(fields))]
+        return self._to_device(matrix), targets
+
+    def _to_device(self, matrix):
+        if array_api_compat.is_cupy_array(self.data):
+            import cupyx.scipy.sparse as csp
+            matrix = csp.csr_matrix(matrix)
+        return matrix.astype(self.data.dtype)
+
+
+def host_coo_to_csr(rows, cols, data, shape):
+    """Scipy CSR matrix from lists of COO index and data arrays."""
+    concat = lambda arrays: np.concatenate(arrays) if arrays else np.zeros(0, dtype=int)
+    return sparse.csr_matrix((concat(data), (concat(rows), concat(cols))), shape=shape)
+
+
+def host_csr(matrix):
+    """Scipy copy of a Scipy or Cupy sparse matrix."""
+    if sparse.issparse(matrix):
+        return matrix
+    return matrix.get()
 
 
 class FieldSystem(CoeffSystem):

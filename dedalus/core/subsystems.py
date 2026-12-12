@@ -332,6 +332,21 @@ class Subproblem:
         return buffer, views
 
     @CachedMethod
+    def buffer_index(self, fields):
+        """
+        Positions in the fields' concatenated flat data of the entries of a gather buffer
+        (see _build_buffer_views), shape (buffer size, number of subsystems).
+        """
+        index = [np.zeros((0, len(self.subsystems)), dtype=int)]
+        offset = 0
+        for field in fields:
+            if self.field_size(field):
+                flat = offset + np.arange(field.data.size).reshape(field.data.shape)
+                index.append(np.stack([flat[ss.field_slices(field)].ravel() for ss in self.subsystems], axis=1))
+            offset += field.data.size
+        return np.concatenate(index)
+
+    @CachedMethod
     def _input_field_views(self, fields):
         views = []
         for field, buffer_data in zip(fields, self._input_views):

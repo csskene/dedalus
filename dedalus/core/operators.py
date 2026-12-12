@@ -2978,21 +2978,49 @@ class PolarMOperator(SpectralOperator):
         # Set output layout
         out.preset_layout(operand.layout)
         out.data[:] = 0
-        # Apply operator
+        # Apply operator to all m at once along the merged azimuthal and radial axes
         S_in = basis.spin_weights(operand.tensorsig)
-        slices = [slice(None) for i in range(self.dist.dim)]
         for spinindex_in, spintotal_in in np.ndenumerate(S_in):
             for spinindex_out in self.spinindex_out(spinindex_in):
                 comp_in = operand.data[spinindex_in]
                 comp_out = out.data[spinindex_out]
-                for m, mg_slice, mc_slice, n_slice in basis.m_maps(self.dist):
-                    slices[axis-1] = mc_slice
-                    slices[axis] = n_slice
-                    vec_in  = comp_in[tuple(slices)]
-                    vec_out = comp_out[tuple(slices)]
-                    if vec_in.size and vec_out.size:
-                        A = self.radial_matrix_device(spinindex_in, spinindex_out, m)
-                        vec_out += apply_matrix(A, vec_in, axis=axis)
+                if comp_in.size and comp_out.size:
+                    shape_in = comp_in.shape[axis-1:axis+1]
+                    shape_out = comp_out.shape[axis-1:axis+1]
+                    A = self.m_block_matrix_device(basis, spinindex_in, spinindex_out, shape_in, shape_out)
+                    vec_in = comp_in.reshape(comp_in.shape[:axis-1] + (-1,) + comp_in.shape[axis+1:])
+                    comp_out += apply_matrix(A, vec_in, axis=axis-1).reshape(comp_out.shape)
+
+    @CachedMethod
+    def m_block_matrix_device(self, basis, spinindex_in, spinindex_out, shape_in, shape_out):
+        """
+        Radial matrices of all local m as one sparse matrix on the merged (azimuth, radius) axes.
+
+        Row phi*Nr_out + n holds the radial matrix of the m at azimuthal index phi. One product
+        with this matrix replaces a loop of per-m products.
+        """
+        rows, cols, data = [np.zeros(0, dtype=int)], [np.zeros(0, dtype=int)], [np.zeros(0)]
+        for m, mg_slice, mc_slice, n_slice in basis.m_maps(self.dist):
+            phis_in = range(shape_in[0])[mc_slice]
+            phis_out = range(shape_out[0])[mc_slice]
+            n_in = range(shape_in[1])[n_slice]
+            n_out = range(shape_out[1])[n_slice]
+            if not (phis_in and phis_out and n_in and n_out):
+                continue
+            # A single input azimuthal index (constant operand) broadcasts to all output ones
+            if len(phis_in) == 1:
+                phis_in = [phis_in[0]] * len(phis_out)
+            A = sparse.coo_matrix(self.radial_matrix(spinindex_in, spinindex_out, m))
+            for phi_in, phi_out in zip(phis_in, phis_out, strict=True):
+                rows.append(phi_out*shape_out[1] + n_out.start + A.row)
+                cols.append(phi_in*shape_in[1] + n_in.start + A.col)
+                data.append(A.data)
+        shape = (prod(shape_out), prod(shape_in))
+        matrix = sparse.csr_matrix((np.concatenate(data), (np.concatenate(rows), np.concatenate(cols))), shape=shape)
+        if array_api_compat.is_cupy_namespace(self.array_namespace):
+            import cupyx.scipy.sparse as csp
+            matrix = csp.csr_matrix(matrix)
+        return matrix
 
     @CachedMethod
     def radial_matrix_device(self, spinindex_in, spinindex_out, m):

@@ -547,6 +547,8 @@ class RungeKuttaIMEX:
         self.MX0 = CoeffSystem(solver.subproblems, dtype=solver.dtype, array_namespace=self.xp)
         self.LX = [CoeffSystem(solver.subproblems, dtype=solver.dtype, array_namespace=self.xp) for i in range(self.stages)]
         self.F = [CoeffSystem(solver.subproblems, dtype=solver.dtype, array_namespace=self.xp) for i in range(self.stages)]
+        # Buffer for the state of all subproblems
+        self.X = CoeffSystem(solver.subproblems, dtype=solver.dtype, array_namespace=self.xp)
 
         self._LHS_params = None
         self.axpy_xp = get_axpy(self.xp, solver.dtype)
@@ -576,6 +578,7 @@ class RungeKuttaIMEX:
         LX = self.LX
         LX0 = LX[0]
         F = self.F
+        X = self.X
         A = self.A
         H = self.H
         c = self.c
@@ -593,8 +596,9 @@ class RungeKuttaIMEX:
         # Ensure coeff space before subsystem gathers
         # TODO: add option to evaluate this matrix-free (e.g for high-bandwidth NCCs when using fast transforms)
         evaluator.require_coeff_space(state_fields)
+        X.gather_inputs(state_fields)
         for sp in subproblems:
-            spX = sp.gather_inputs(state_fields)
+            spX = X.get_subdata(sp)
             apply_sparse(sp.M_min_device, spX, axis=0, out=MX0.get_subdata(sp))
             apply_sparse(sp.L_min_device, spX, axis=0, out=LX0.get_subdata(sp))
 
@@ -607,8 +611,9 @@ class RungeKuttaIMEX:
                 LXi = LX[i-1]
                 # Ensure coeff space before subsystem gathers
                 evaluator.require_coeff_space(state_fields)
+                X.gather_inputs(state_fields)
                 for sp in subproblems:
-                    spX = sp.gather_inputs(state_fields)
+                    spX = X.get_subdata(sp)
                     apply_sparse(sp.L_min_device, spX, axis=0, out=LXi.get_subdata(sp))
 
             # Compute F(n,i-1), only doing output on first evaluation
@@ -616,10 +621,8 @@ class RungeKuttaIMEX:
                 evaluator.evaluate_scheduled(iteration=iteration, wall_time=wall_time, sim_time=solver.sim_time, timestep=dt)
             else:
                 evaluator.evaluate_group('F')
-            Fi = F[i-1]
-            for sp in subproblems:
-                # F fields should be in coeff space from evaluator
-                sp.gather_outputs(F_fields, out=Fi.get_subdata(sp))
+            # F fields should be in coeff space from evaluator
+            F[i-1].gather_outputs(F_fields)
 
             # Construct RHS(n,i)
             if RHS.data.size:
@@ -649,7 +652,8 @@ class RungeKuttaIMEX:
                 # Slice out valid subdata, skipping invalid components
                 spRHS = RHS.get_subdata(sp)
                 spX = sp.LHS_solvers[i].solve(spRHS)  # CREATES TEMPORARY
-                sp.scatter_inputs(spX, state_fields)
+                self.xp.copyto(X.get_subdata(sp), spX)
+            X.scatter_inputs(state_fields)
             solver.sim_time = sim_time_0 + k*c[i]
 
 
