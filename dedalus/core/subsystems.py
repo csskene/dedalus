@@ -579,8 +579,8 @@ class Subproblem:
             raise ValueError("Non-square system: group={}, I={}, J={}".format(self.group, valid_eqn.nnz, valid_var.nnz))
 
         # Permutations
-        left_perm = left_permutation(self, eqns, bc_top=solver.bc_top, interleave_components=solver.interleave_components).tocsr()
-        right_perm = right_permutation(self, vars, tau_left=solver.tau_left, interleave_components=solver.interleave_components).tocsr()
+        left_perm = left_permutation(self, eqns, bc_top=solver.bc_top, interleave_components=solver.interleave_components, coupled_axes_first=solver.coupled_axes_first).tocsr()
+        right_perm = right_permutation(self, vars, tau_left=solver.tau_left, interleave_components=solver.interleave_components, coupled_axes_first=solver.coupled_axes_first).tocsr()
 
         # Preconditioners on CPU
         # TODO: remove astype casting, requires dealing with used types in apply_sparse
@@ -659,7 +659,22 @@ class Subproblem:
             setattr(self, '{:}_exp'.format(name), expanded.tocsr())
 
 
-def left_permutation(subproblem, equations, bc_top, interleave_components):
+def mode_order(subproblem, shape, coupled_axes_first):
+    """Order of the flattened modes of a subproblem field with the given coefficient shape."""
+    size = prod(shape)
+    if not coupled_axes_first or size == 0:
+        return range(size)
+    # Coupled axes outermost keeps the separable modes of one coupled mode adjacent
+    coupling = subproblem.problem.matrix_coupling
+    coupled = [axis for axis in range(len(shape)) if coupling[axis]]
+    separable = [axis for axis in range(len(shape)) if not coupling[axis]]
+    indices = np.indices(shape).reshape(len(shape), size)
+    # np.lexsort sorts by its last key first
+    keys = [indices[axis] for axis in (coupled + separable)[::-1]]
+    return np.lexsort(keys).tolist()
+
+
+def left_permutation(subproblem, equations, bc_top, interleave_components, coupled_axes_first=False):
     """
     Left permutation acting on equations.
     bc_top determines if lower-dimensional equations are placed at the top or bottom of the matrix.
@@ -670,6 +685,8 @@ def left_permutation(subproblem, equations, bc_top, interleave_components):
         Modes > Components > Equations
     Output ordering with interleave_components=False:
         Modes > Equations > Components
+    With coupled_axes_first=True, modes are ordered by their indices along the
+    problem's coupled axes first, then along the separable axes.
     """
     # Compute hierarchy or input equation indices
     i = 0
@@ -683,11 +700,10 @@ def left_permutation(subproblem, equations, bc_top, interleave_components):
             L1.append([])
             L0.append(L1)
             continue
+        order = mode_order(subproblem, vfshape[1:], coupled_axes_first)
         for comp in range(vfshape[0]):
-            L2 = []
-            for coeff in range(prod(vfshape[1:])):
-                L2.append(i)
-                i += 1
+            L2 = [i + coeff for coeff in order]
+            i += len(order)
             L1.append(L2)
         L0.append(L1)
     # Reverse list hierarchy, grouping by dimension
@@ -723,7 +739,7 @@ def left_permutation(subproblem, equations, bc_top, interleave_components):
     return perm_matrix(indices, source_index=True, sparse=True).tocsr()
 
 
-def right_permutation(subproblem, variables, tau_left, interleave_components):
+def right_permutation(subproblem, variables, tau_left, interleave_components, coupled_axes_first=False):
     """
     Right permutation acting on variables.
     tau_left determines if lower-dimensional variables are placed at the left or right of the matrix.
@@ -734,6 +750,8 @@ def right_permutation(subproblem, variables, tau_left, interleave_components):
         Modes > Components > Variables
     Output ordering with interleave_components=False:
         Modes > Variables > Components
+    With coupled_axes_first=True, modes are ordered by their indices along the
+    problem's coupled axes first, then along the separable axes.
     """
     # Compute hierarchy or input variable indices
     i = 0
@@ -747,11 +765,10 @@ def right_permutation(subproblem, variables, tau_left, interleave_components):
             L1.append([])
             L0.append(L1)
             continue
+        order = mode_order(subproblem, vfshape[1:], coupled_axes_first)
         for comp in range(vfshape[0]):
-            L2 = []
-            for coeff in range(prod(vfshape[1:])):
-                L2.append(i)
-                i += 1
+            L2 = [i + coeff for coeff in order]
+            i += len(order)
             L1.append(L2)
         L0.append(L1)
     # Reverse list hierarchy, grouping by dimension

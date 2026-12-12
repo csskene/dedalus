@@ -52,12 +52,14 @@ class SolverBase:
         Whether to place tau columns at left of matrices. Default taken from config.
     interleave_components : bool, optional
         Whether to interleave components before variables. Default taken from config.
+    coupled_axes_first : bool, optional
+        Whether to order modes by the problem's coupled axes first. Default taken from config.
     store_expanded_matrices : bool, optional
         Whether to store right-preconditioned matrices. Default taken from config.
     """
 
     def __init__(self, problem, ncc_cutoff=1e-6, max_ncc_terms=None, entry_cutoff=1e-12, matrix_coupling=None, matsolver=None,
-                 bc_top=None, tau_left=None, interleave_components=None, store_expanded_matrices=None):
+                 bc_top=None, tau_left=None, interleave_components=None, coupled_axes_first=None, store_expanded_matrices=None):
         # Take attributes from problem
         self.problem = problem
         self.dist = problem.dist
@@ -118,13 +120,16 @@ class SolverBase:
         if interleave_components is None:
             interleave_components = config['matrix construction'].getboolean('INTERLEAVE_COMPONENTS')
         self.interleave_components = interleave_components
+        if coupled_axes_first is None:
+            coupled_axes_first = config['matrix construction'].getboolean('COUPLED_AXES_FIRST')
+        self.coupled_axes_first = coupled_axes_first
         if store_expanded_matrices is None:
             store_expanded_matrices = config['matrix construction'].getboolean('STORE_EXPANDED_MATRICES')
         self.store_expanded_matrices = store_expanded_matrices
         # Process option overrides from matsolver
         for key, value in matsolver.config.items():
             if getattr(self, key, None) is not value:
-                logger.info("matsolver overriding solver option '%i' with '%s'" %(key, value))
+                logger.info("matsolver overriding solver option '%s' with '%s'" %(key, value))
                 setattr(self, key, value)
         # Setup subsystems and subproblems without building matrices
         self.subsystems = subsystems.build_subsystems(self)
