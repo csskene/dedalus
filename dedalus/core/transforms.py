@@ -8,6 +8,7 @@ import scipy.fft
 import scipy.fftpack
 from ..libraries import dedalus_sphere
 from math import prod
+from types import SimpleNamespace
 import array_api_compat
 
 from . import basis
@@ -1558,6 +1559,9 @@ class DiskRadialTransform(NonSeparableTransform):
         - Remove dependence on gdata_shape?
     """
 
+    # Number of groups of m transformed together (see _m_buckets)
+    m_bucket_count = 4
+
     def __init__(self, gdata_shape, basis_shape, axis, m_maps, s, k, alpha, dtype=np.complex128, dealias_before_converting=None, array_namespace=np):
         self.Nphi = basis_shape[0]
         self.Nmax = basis_shape[1] - 1
@@ -1572,36 +1576,78 @@ class DiskRadialTransform(NonSeparableTransform):
         self.array_namespace = array_namespace
 
     def forward_reduced(self, gdata, cdata):
-        # local_m = self.local_m
-        # if gdata.shape[1] != len(local_m): # do we want to do this check???
-        #     raise ValueError("gdata.shape[1]: %i, len(local_m): %i" %(gdata.shape[1], len(local_m)))
-        m_matrices = self._forward_matrices
-        Nphi = self.Nphi
-        Nmax = self.Nmax
-        for m, mg_slice, mc_slice, n_slice in self.m_maps:
-            # Skip transforms when |m| > 2*Nmax
-            if abs(m) <= 2*Nmax:
-                # Use rectangular transform matrix, padded with zeros when Nmin > abs(m)//2
-                grm = gdata[:, mg_slice, :, :]
-                crm = cdata[:, mc_slice, n_slice, :]
-                apply_matrix(m_matrices[m], grm, axis=2, out=crm)
+        xp = self.array_namespace
+        N0, N3 = gdata.shape[0], gdata.shape[3]
+        for bucket in self._m_buckets:
+            # One matrix product per azimuthal index, with the outer axes as columns: (P, Ng, N0*N3).
+            # Broadcasting the matrices over N0 instead would make N0 times more, tiny, products.
+            P, Nc, Ng = bucket.forward.shape
+            grm = xp.moveaxis(gdata[:, bucket.phi_grid], 0, 2).reshape(P, Ng, N0 * N3)
+            crm = xp.matmul(bucket.forward, grm)
+            # Scatter only the valid radial modes of each m
+            crm = crm[bucket.p, bucket.c].reshape(-1, N0, N3)
+            cdata[:, bucket.phi_coeff, bucket.n, :] = xp.moveaxis(crm, 0, 1)
 
     def backward_reduced(self, cdata, gdata):
-        # local_m = self.local_m
-        # if gdata.shape[1] != len(local_m): # do we want to do this check???
-        #     raise ValueError("gdata.shape[1]: %i, len(local_m): %i" %(gdata.shape[1], len(local_m)))
-        m_matrices = self._backward_matrices
-        Nphi = self.Nphi
-        Nmax = self.Nmax
-        for m, mg_slice, mc_slice, n_slice in self.m_maps:
-            if abs(m) > 2*Nmax:
-                # Write zeros because they'll be used by the inverse azimuthal transform
-                gdata[:, mg_slice, :, :] = 0
-            else:
-                # Use rectangular transform matrix, padded with zeros when Nmin > abs(m)//2
-                grm = gdata[:, mg_slice, :, :]
-                crm = cdata[:, mc_slice, n_slice, :]
-                apply_matrix(m_matrices[m], crm, axis=2, out=grm)
+        xp = self.array_namespace
+        # Write zeros for |m| > 2*Nmax because they'll be used by the inverse azimuthal transform
+        gdata[:, self._phi_zero] = 0
+        N0, N3 = cdata.shape[0], cdata.shape[3]
+        for bucket in self._m_buckets:
+            # Gather the valid radial modes of each m, zero-padded to Nc, with the outer axes as columns: (P, Nc, N0*N3)
+            P, Ng, Nc = bucket.backward.shape
+            crm = xp.zeros((P, Nc, N0 * N3), dtype=cdata.dtype)
+            crm[bucket.p, bucket.c] = xp.moveaxis(cdata[:, bucket.phi_coeff, bucket.n, :], 0, 1).reshape(-1, N0 * N3)
+            grm = xp.matmul(bucket.backward, crm)
+            gdata[:, bucket.phi_grid] = xp.moveaxis(grm.reshape(P, Ng, N0, N3), 2, 0)
+
+    @CachedAttribute
+    def _m_buckets(self):
+        """
+        Groups of m whose transforms are applied together as one batched product.
+
+        Grouping m by radial size keeps the zero-padding small under the triangular
+        truncation, at a few products per transform instead of one per m.
+        """
+        m_maps = [m_map for m_map in self.m_maps if abs(m_map[0]) <= 2*self.Nmax]
+        if not m_maps:
+            return []
+        radial_size = lambda m_map: m_map[3].stop - m_map[3].start
+        m_maps.sort(key=radial_size)
+        buckets = []
+        for group in np.array_split(np.arange(len(m_maps)), min(self.m_bucket_count, len(m_maps))):
+            group = [m_maps[i] for i in group]
+            buckets.append(self._build_m_bucket(group, max(map(radial_size, group))))
+        return buckets
+
+    def _build_m_bucket(self, m_maps, Nc):
+        """Stack the transform matrices of a group of m, zero-padded to Nc radial modes, once per azimuthal index."""
+        xp = self.array_namespace
+        phi_grid, phi_coeff, forward, backward, p, c, n = [], [], [], [], [], [], []
+        for m, mg_slice, mc_slice, n_slice in m_maps:
+            Wf = self._forward_matrices[m]
+            Wb = self._backward_matrices[m]
+            Nm = n_slice.stop - n_slice.start
+            for phi_g, phi_c in zip(range(mg_slice.start, mg_slice.stop), range(mc_slice.start, mc_slice.stop)):
+                # Product index p, padded row c and coefficient mode n of each valid radial mode
+                p.extend([len(phi_grid)] * Nm)
+                c.extend(range(Nm))
+                n.extend(range(n_slice.start, n_slice.stop))
+                phi_coeff.extend([phi_c] * Nm)
+                phi_grid.append(phi_g)
+                forward.append(xp.pad(Wf, ((0, Nc - Nm), (0, 0))))
+                backward.append(xp.pad(Wb, ((0, 0), (0, Nc - Nm))))
+        indices = dict(phi_grid=phi_grid, phi_coeff=phi_coeff, p=p, c=c, n=n)
+        bucket = SimpleNamespace(**{key: xp.asarray(value, dtype=int) for key, value in indices.items()})
+        bucket.forward = xp.stack(forward)
+        bucket.backward = xp.stack(backward)
+        return bucket
+
+    @CachedAttribute
+    def _phi_zero(self):
+        """Azimuthal grid indices of the m above 2*Nmax."""
+        phi = [i for m, mg_slice, mc_slice, n_slice in self.m_maps if abs(m) > 2*self.Nmax for i in range(mg_slice.start, mg_slice.stop)]
+        return self.array_namespace.asarray(phi, dtype=int)
 
     @CachedAttribute
     def _quadrature(self):
