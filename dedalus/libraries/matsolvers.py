@@ -4,6 +4,7 @@ import numpy as np
 import scipy.linalg as sla
 import scipy.sparse as sp
 import scipy.sparse.linalg as spla
+from scipy.sparse.csgraph import connected_components
 from functools import partial
 import array_api_compat
 try:
@@ -231,6 +232,208 @@ class ScipyBanded(BandedSolver):
 
     def solve(self, vector):
         return sla.solve_banded(self.lu, self.ab, vector, check_finite=False)
+
+
+@add_solver
+class BandedWoodbury(SparseSolver):
+    """
+    Batched banded LU solve, with dense leading rows added back by the Woodbury formula.
+
+    The matrix is split into its independent blocks (connected components of its sparsity
+    pattern), such as decoupled parities or modes grouped into one subproblem. Each block is
+    written as A = At + U V^T, where U selects the k leading rows with entries outside the band
+    (e.g. boundary conditions, with BC_TOP) and At is banded. At is factored on the CPU with
+    LAPACK gbtrf, and the solves of all blocks run together as one batch on the device. Blocks
+    that cannot be solved this way to the tolerance use a dense inverse instead.
+    """
+
+    config = {'bc_top': True, 'tau_left': False, 'coupled_axes_first': True}
+    # Most leading rows of a block that may be treated as dense
+    max_dense_rows = 32
+    # Accepted relative error of the banded solve of each block, and the largest accepted
+    # condition number (1 / tolerance) of its Woodbury capacitance matrix
+    tolerance = 1e-10
+
+    def __init__(self, matrix, array_namespace=np, solver=None):
+        self.array_namespace = array_namespace
+        self.solver = solver
+        matrix = sp.csr_matrix(matrix)
+        self.shape = matrix.shape
+        self.dtype = matrix.dtype
+        banded, dense = [], []
+        for rows, cols in self.split_blocks(matrix):
+            A = matrix[rows][:, cols]
+            factors = self.factor_block(A, *self.block_band(A))
+            if factors is None:
+                dense.append((rows, cols, sla.inv(A.toarray())))
+            else:
+                banded.append((rows, cols) + factors)
+        # Common storage sizes of the banded blocks
+        self.B = len(banded)
+        self.N = max((len(rows) for rows, *_ in banded), default=0)
+        self.kl = max((kl for rows, cols, kl, ku, *_ in banded), default=0)
+        self.ku = max((ku for rows, cols, kl, ku, *_ in banded), default=0)
+        self.k = max((V.shape[1] for *_, V in banded), default=0)
+        self._store_banded(banded)
+        self._store_dense(dense)
+
+    @staticmethod
+    def split_blocks(matrix):
+        """Row and column indices of the independent blocks of the matrix."""
+        # Rows and columns are separate nodes, so row and column orderings need not match
+        n = matrix.shape[0]
+        if n == 0:
+            return []
+        graph = sp.bmat([[None, matrix], [matrix.T, None]])
+        count, labels = connected_components(graph, directed=False)
+        row_labels, col_labels = labels[:n], labels[n:]
+        blocks = []
+        for label in range(count):
+            rows = np.flatnonzero(row_labels == label)
+            cols = np.flatnonzero(col_labels == label)
+            if len(rows) != len(cols):
+                raise ValueError("Matrix has a non-square block.")
+            blocks.append((rows, cols))
+        return blocks
+
+    def block_band(self, A):
+        """Lower and upper bandwidths of a block, and its number k of dense leading rows."""
+        A = sp.coo_matrix(A)
+        n = A.shape[0]
+        offsets = A.col - A.row
+        row_lower = np.zeros(n, dtype=int)
+        row_upper = np.zeros(n, dtype=int)
+        np.maximum.at(row_lower, A.row, -offsets)
+        np.maximum.at(row_upper, A.row, offsets)
+        kl = max(0, row_lower.max(initial=0))
+        # Upper bandwidth of rows k and below, for each k
+        ku_below = np.maximum.accumulate(row_upper[::-1])[::-1]
+        # Storage per row: band LU (2 kl + ku + 1 entries) plus W C^-1 and V (2 k entries)
+        ks = np.arange(min(self.max_dense_rows, n - 1) + 1)
+        storage = 2*kl + ku_below[ks] + 1 + 2*ks
+        k = int(ks[np.argmin(storage)])
+        return kl, int(ku_below[k]), k
+
+    def factor_block(self, A, kl, ku, k):
+        """
+        Factor a block with bandwidths kl, ku and k dense leading rows.
+
+        Returns kl, ku, the gbtrf factors and pivots of At, W C^-1 and V (both shape (n, k)),
+        or None if the block should use a dense inverse: when band storage is no smaller than
+        dense storage, or the banded solve misses the tolerance.
+        """
+        n = A.shape[0]
+        if 2*kl + ku + 1 + 2*k >= n:
+            return None
+        ab, VT = self.split_band(A, kl, ku, k)
+        gbtrf, gbtrs = sla.get_lapack_funcs(('gbtrf', 'gbtrs'), (ab,))
+        lu, ipiv, info = gbtrf(ab, kl, ku)
+        if info != 0:
+            return None
+        V = VT.toarray().T
+        W, info = gbtrs(lu, kl, ku, np.eye(n, k, dtype=self.dtype), ipiv)
+        C = np.identity(k) + V.T @ W
+        # Comparisons are written so that NaN rejects the block
+        if k and not np.linalg.cond(C) <= 1 / self.tolerance:
+            return None
+        WC = W @ sla.inv(C) if k else W
+        # Residual check on a random vector catches ill-conditioning the checks above miss
+        x = np.random.default_rng(0).standard_normal(n)
+        y, info = gbtrs(lu, kl, ku, A @ x, ipiv)
+        y = y - WC @ (V.T @ y)
+        if not np.linalg.norm(y - x) <= self.tolerance * np.linalg.norm(x):
+            return None
+        return kl, ku, lu, ipiv, WC, V
+
+    def split_band(self, A, kl, ku, k):
+        """LAPACK band storage of At, and the out-of-band part V^T of the k leading rows."""
+        A = sp.coo_matrix(A)
+        n = A.shape[0]
+        offsets = A.col - A.row
+        in_band = (offsets >= -kl) & (offsets <= ku)
+        # ab[kl + ku + i - j, j] = At[i, j]; the top kl rows hold fill from pivoting
+        ab = np.zeros((2*kl+ku+1, n), dtype=self.dtype)
+        ab[kl + ku - offsets[in_band], A.col[in_band]] = A.data[in_band]
+        out = ~in_band
+        VT = sp.coo_matrix((A.data[out], (A.row[out], A.col[out])), shape=(k, n))
+        return ab, VT
+
+    def _store_banded(self, banded):
+        """Stack the banded factors on the device, batch axis last, padded to size N with identity blocks."""
+        xp = self.array_namespace
+        N, B, k = self.N, self.B, self.k
+        lu = np.zeros((2*self.kl+self.ku+1, N, B), dtype=self.dtype)
+        lu[self.kl+self.ku] = 1
+        ipiv = np.tile(np.arange(N, dtype=np.int32)[:, None], (1, B))
+        WC = np.zeros((N, B, k), dtype=self.dtype)
+        V = np.zeros((N, B, k), dtype=self.dtype)
+        row_index = np.zeros((N, B), dtype=np.int64)
+        col_index = np.zeros((N, B), dtype=np.int64)
+        valid = np.zeros((N, B), dtype=bool)
+        for b, (rows, cols, kl_b, ku_b, lu_b, ipiv_b, WC_b, V_b) in enumerate(banded):
+            n, kb = len(rows), WC_b.shape[1]
+            # Align the diagonal row kl_b + ku_b of this block's factors with row kl + ku
+            shift = (self.kl + self.ku) - (kl_b + ku_b)
+            lu[shift:shift+len(lu_b), :n, b] = lu_b
+            ipiv[:n, b] = ipiv_b
+            WC[:n, b, :kb] = WC_b
+            V[:n, b, :kb] = V_b
+            row_index[:n, b] = rows
+            col_index[:n, b] = cols
+            valid[:n, b] = True
+        if array_api_compat.is_cupy_namespace(xp):
+            # The GPU kernel indexes with unsigned integers
+            ipiv = ipiv.astype(np.uint32)
+        self.lu = xp.asarray(lu)
+        self.ipiv = xp.asarray(ipiv)
+        self.WC = xp.asarray(WC)
+        self.V = xp.asarray(V)
+        self.row_index = xp.asarray(row_index)
+        self.col_index = xp.asarray(col_index[valid])
+        self.valid_index = xp.asarray(np.flatnonzero(valid))
+
+    def _store_dense(self, dense):
+        """Stack the dense inverses on the device, in batches of equal block size."""
+        xp = self.array_namespace
+        self.dense = []
+        sizes = sorted(set(len(rows) for rows, cols, Ainv in dense))
+        for n in sizes:
+            group = [block for block in dense if len(block[0]) == n]
+            rows = np.stack([rows for rows, cols, Ainv in group])
+            cols = np.concatenate([cols for rows, cols, Ainv in group])
+            Ainv = np.stack([Ainv for rows, cols, Ainv in group])
+            self.dense.append((xp.asarray(rows), xp.asarray(cols), xp.asarray(Ainv)))
+
+    def _solve_banded(self, x):
+        """Solve the banded blocks in place for x of shape (N, B, C), then apply the Woodbury correction."""
+        xp = self.array_namespace
+        if array_api_compat.is_cupy_namespace(xp):
+            from ..tools.linalg_gpu import cupy_banded_lu_solve
+            cupy_banded_lu_solve(self.lu, self.ipiv, x, self.kl, self.ku)
+        else:
+            gbtrs, = sla.get_lapack_funcs(('gbtrs',), (self.lu,))
+            for b in range(self.B):
+                x[:, b], info = gbtrs(self.lu[:, :, b], self.kl, self.ku, x[:, b], self.ipiv[:, b])
+        if self.k:
+            VTx = xp.einsum('nbk,nbc->bkc', self.V, x)
+            x = x - xp.einsum('nbk,bkc->nbc', self.WC, VTx)
+        return x
+
+    def solve(self, vector):
+        xp = self.array_namespace
+        squeeze = (vector.ndim == 1)
+        if squeeze:
+            vector = vector[:, None]
+        out = xp.zeros((self.shape[1], vector.shape[1]), dtype=xp.result_type(self.dtype, vector.dtype))
+        C = vector.shape[1]
+        if self.B:
+            x = vector[self.row_index].astype(out.dtype, copy=False)
+            x = self._solve_banded(x)
+            out[self.col_index] = x.reshape(-1, C)[self.valid_index]
+        for rows, cols, Ainv in self.dense:
+            # rows (Bd, n), Ainv (Bd, n, n): one batched product per block size
+            out[cols] = (Ainv @ vector[rows]).reshape(-1, C)
+        return out[:, 0] if squeeze else out
 
 
 @add_solver

@@ -1,5 +1,6 @@
 """Linear algebra routines using cupy."""
 
+import functools
 import numpy as np
 import math
 try:
@@ -552,3 +553,97 @@ def cupy_solve_upper_csr_last(matrix, array, out):
 def cupy_solve_upper_csr_mid(matrix, array, out):
     """Solve upper triangular CSR matrix along middle axis of 3D array."""
     raise NotImplementedError
+
+
+SHARED_MEMORY_BYTES = 48 * 1024
+WARP_SIZE = 32
+MAX_WARPS_PER_BLOCK = 8
+
+
+@functools.cache
+def banded_lu_solve_kernel(dtype):
+    """Banded LU solve kernel for data of the given dtype (shared memory needs a fixed type)."""
+
+    @jit.rawkernel()
+    def kernel(lu, ipiv, x, kl, ku, N, B, C):
+        """Solve with LAPACK gbtrf band LU factors, one warp per (matrix, column)."""
+        lane = jit.threadIdx.x % WARP_SIZE
+        warp = jit.threadIdx.x // WARP_SIZE
+        task = jit.blockIdx.x * (jit.blockDim.x // WARP_SIZE) + warp
+        if task >= B * C:
+            return
+        b = task // C
+        c = task % C
+        kd = kl + ku
+        # Each warp keeps its column in shared memory, at xs[s + j]. The sweeps go row by row;
+        # within a row the lanes update the band entries below (forward) or above (backward).
+        xs = jit.shared_memory(dtype, None)
+        s = warp * N
+        for j in range(lane, N, WARP_SIZE):
+            xs[s + j] = x[j, b, c]
+        jit.syncwarp()
+        # Forward sweep: row interchange, then eliminate below with the unit lower factor.
+        # Each lane loads its first factor entry of the row before the warp waits on the
+        # interchange, so the row costs one global memory latency rather than two.
+        for j in range(N):
+            if lane < kl and j + lane + 1 < N:
+                factor = lu[kd + lane + 1, j, b]
+            if lane == 0:
+                p = ipiv[j, b]
+                if p != j:
+                    swap = xs[s + p]
+                    xs[s + p] = xs[s + j]
+                    xs[s + j] = swap
+            jit.syncwarp()
+            xj = xs[s + j]
+            for t in range(lane + 1, kl + 1, WARP_SIZE):
+                if j + t < N:
+                    if t > WARP_SIZE:
+                        factor = lu[kd + t, j, b]
+                    xs[s + j + t] = xs[s + j + t] - factor * xj
+            jit.syncwarp()
+        # Backward sweep: divide by the upper diagonal, then eliminate above (loads first, as above)
+        for jj in range(N):
+            j = N - 1 - jj
+            if lane < kd and lane + 1 <= j:
+                factor = lu[kd - lane - 1, j, b]
+            if lane == 0:
+                diagonal = lu[kd, j, b]
+                xs[s + j] = xs[s + j] / diagonal
+            jit.syncwarp()
+            xj = xs[s + j]
+            for t in range(lane + 1, kd + 1, WARP_SIZE):
+                if t <= j:
+                    if t > WARP_SIZE:
+                        factor = lu[kd - t, j, b]
+                    xs[s + j - t] = xs[s + j - t] - factor * xj
+            jit.syncwarp()
+        for j in range(lane, N, WARP_SIZE):
+            x[j, b, c] = xs[s + j]
+
+    return kernel
+
+
+def cupy_banded_lu_solve(lu, ipiv, x, kl, ku):
+    """
+    In-place batched banded LU solve on the GPU.
+
+    Parameters
+    ----------
+    lu : cupy array, shape (2*kl+ku+1, N, B)
+        LAPACK gbtrf factors of B matrices, with the batch axis last.
+    ipiv : cupy array of uint32, shape (N, B)
+        Zero-based gbtrf pivot indices.
+    x : cupy array, shape (N, B, C)
+        Right-hand sides, overwritten with the solutions.
+    """
+    N, B, C = x.shape
+    # Warps per block, limited by the default 48 KiB of dynamic shared memory
+    warps = min(MAX_WARPS_PER_BLOCK, SHARED_MEMORY_BYTES // (N * x.itemsize))
+    if warps == 0:
+        raise ValueError(f"Banded blocks of size {N} do not fit in shared memory.")
+    blocks = (B * C + warps - 1) // warps
+    # Sizes are unsigned to match the thread indices (cupyx.jit refuses int32 / uint32 mixing)
+    sizes = [cp.uint32(n) for n in (kl, ku, N, B, C)]
+    kernel = banded_lu_solve_kernel(x.dtype.type)
+    kernel((blocks,), (warps * WARP_SIZE,), (lu, ipiv, x, *sizes), shared_mem=warps * N * x.itemsize)
